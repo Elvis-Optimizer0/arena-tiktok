@@ -56,6 +56,8 @@ const CFG = {
   QUEUE_COINS: 10,     // monedas para entrar a la fila (10 rosas)
   SKIP_COINS: 90,      // monedas para saltar la fila (3 donas de 30)
   QUEUE_MAX: 20,       // tamaño de la fila; llena: solo entra quien salta con donas
+  FREE_WAIT_MAX: 30,   // gratis en espera (entran solos cuando se libera un puesto)
+  FREE_IDLE_MS: 120000,// si un gratis no interactúa en este tiempo, sale de la espera
   BIG_COINS: 300,      // regalo único que dispara el agradecimiento grande
   POWER_BOOST: 5,      // regalo >= esto: impulso de velocidad
   POWER_SHIELD: 30,    // regalo >= esto: escudo
@@ -64,7 +66,7 @@ const CFG = {
 
 /* ===== ESTADO ===== */
 const R = 500;                       // radio lógico de la arena
-const players = new Map(), bots = [], queue = [], parts = [], feed = [];
+const players = new Map(), bots = [], queue = [], waiting = [], parts = [], feed = [];
 const cv = document.getElementById("c"), ctx = cv.getContext("2d");
 let W, H, S, DPR = 1;
 
@@ -83,13 +85,29 @@ function spawn(p) {
   bots.push({ p, x: Math.cos(a) * d, y: Math.sin(a) * d, vx: 0, vy: 0, r, hp: 60 + r * 1.5,
               max: 60 + r * 1.5, shield: 0, giant: 0, boost: 0, flash: 0, hue: hueOf(p.id), dead: false, last: null });
 }
-function refill() { while (bots.length < CFG.MAX_BOTS && queue.length) spawn(queue.shift()); }
-function tryFree(p) { if (!botOf(p) && !queue.includes(p) && bots.length < CFG.MAX_BOTS && !queue.length) spawn(p); }
+function refill() {
+  while (bots.length < CFG.MAX_BOTS) {
+    let p = queue.shift();           // primero los que pagaron
+    while (!p && waiting.length) {   // luego los gratis, en orden de llegada
+      const q = waiting.shift();
+      if (!botOf(q) && Date.now() - q.seen < CFG.FREE_IDLE_MS) p = q;
+    }
+    if (!p) break;
+    spawn(p);
+  }
+}
+function leaveWaiting(p) { const i = waiting.indexOf(p); if (i >= 0) waiting.splice(i, 1); }
+function tryFree(p) {
+  if (botOf(p) || queue.includes(p) || waiting.includes(p)) return;
+  if (bots.length < CFG.MAX_BOTS && !queue.length && !waiting.length) spawn(p);
+  else if (waiting.length < CFG.FREE_WAIT_MAX) waiting.push(p);
+}
 function log(t) { feed.push(t); if (feed.length > 3) feed.shift(); }
 
 /* ===== EVENTOS (vienen del bot de Python o del modo demo) ===== */
 function handle(ev) {
   const p = P(ev.id, ev.name);
+  p.seen = Date.now();
   if (ev.type === "join" || ev.type === "comment") { tryFree(p); }
   else if (ev.type === "like") { p.likes += ev.count || 1; tryFree(p); }
   else if (ev.type === "gift") gift(p, ev.coins || 0);
@@ -109,11 +127,11 @@ function gift(p, coins) {
       else {
         p.credit -= CFG.SKIP_COINS;
         if (qi >= 0) queue.splice(qi, 1);
-        queue.unshift(p); log(p.name + " saltó la fila");
+        leaveWaiting(p); queue.unshift(p); log(p.name + " saltó la fila");
       }
     } else if (qi < 0 && p.credit >= CFG.QUEUE_COINS) {
       if (queue.length >= CFG.QUEUE_MAX) notice("Fila llena (" + CFG.QUEUE_MAX + "): " + p.name + " necesita " + Math.round(CFG.SKIP_COINS / 30) + " donas para entrar");
-      else { p.credit -= CFG.QUEUE_COINS; queue.push(p); log(p.name + " entró a la fila"); }
+      else { p.credit -= CFG.QUEUE_COINS; leaveWaiting(p); queue.push(p); log(p.name + " entró a la fila"); }
     }
   }
   if (coins >= CFG.BIG_COINS) banner("¡Gracias por tu donación masiva, " + p.name + "!");
@@ -252,13 +270,13 @@ function hud() {
   list(document.getElementById("likers"), "Más likes",
     all.filter(p => p.likes > 0).sort((a, b) => b.likes - a.likes).slice(0, 3).map(p => p.name + " · " + p.likes));
   document.getElementById("queue").textContent = "Peleando " + bots.length + "/" + CFG.MAX_BOTS +
-    " · Fila " + queue.length + "/" + CFG.QUEUE_MAX + (queue.length ? ": " + queue.slice(0, 5).map(p => p.name).join(", ") : "");
+    " · Fila " + queue.length + "/" + CFG.QUEUE_MAX + " · Gratis en espera " + waiting.length + (queue.length ? ": " + queue.slice(0, 5).map(p => p.name).join(", ") : "");
 }
 setInterval(hud, 500);
 (function rules() {
   const el = document.getElementById("rules");
   const h = document.createElement("h2"); h.textContent = "Requisitos para jugar"; el.append(h);
-  [["🆓", "Gratis", "Entra al live y da un like: entras si hay espacio"],
+  [["🆓", "Gratis", "Da un like: entras si hay espacio o esperas tu turno"],
    ["🌹", CFG.QUEUE_COINS + " rosas", "Entras a la fila si la arena está llena"],
    ["🍩", Math.round(CFG.SKIP_COINS / 30) + " donas", "Saltas la fila y pasas al primer lugar"],
    ["🚧", "Fila de " + CFG.QUEUE_MAX, "Si está llena, solo entras saltando con donas"]
